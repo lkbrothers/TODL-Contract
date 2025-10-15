@@ -136,6 +136,34 @@ async function main() {
         await itemParts.waitForDeployment();
         const itemPartsAddr = await itemParts.getAddress();
         console.log("✅ ItemParts 컨트랙트 배포 완료:", itemPartsAddr);
+        if ((await hre.network.provider.send('eth_chainId')) === "0x6300b5ea") {
+            console.log("Verifying contract...");
+            const args = [mainAddr];
+
+            // 배포 직후 인덱싱 대기 (필요 시 5~20초로 조정)
+            await sleep(10000);
+
+            try {
+                await hre.run("verify:verify", {
+                    address: itemPartsAddr,
+                    constructorArguments: args,
+                    contract: "contracts/ItemParts.sol:ItemPartsNFT", // 풀네임 명시(권장)
+                });
+                console.log("✅ Verified:", itemPartsAddr);
+            } catch (e) {
+                const msg = (e?.message || e?.toString() || "").toLowerCase();
+                if (
+                    msg.includes("already verified") ||
+                    msg.includes("contractalreadyverifiederror") ||
+                    msg.includes("already been verified") ||
+                    msg.includes("full match")
+                ) {
+                    console.log("ℹ️ Already verified, skipping:", itemPartsAddr);
+                } else {
+                    throw e; // 진짜 실패만 터뜨림
+                }
+            }
+        }
         await waitIfNeeded();
 
         // 4. Agent 컨트랙트 배포
