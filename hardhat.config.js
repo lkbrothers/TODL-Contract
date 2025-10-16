@@ -3,17 +3,28 @@ require("@typechain/hardhat");
 require('dotenv').config();
 
 require("@nomicfoundation/hardhat-verify");
+require("@matterlabs/hardhat-zksync");
+require("@matterlabs/hardhat-zksync-verify"); 
+
+const ZKSOLC_VERSION = process.env.ZKSOLC_VERSION || "1.4.1"; 
 
 /** @type import('hardhat/config').HardhatUserConfig */
 module.exports = {
   solidity: {
-    version: "0.8.28",
+    version: "0.8.24",
     settings: {
       optimizer: {
         enabled: true,
         runs: 200,
       },
       viaIR: false,
+    },
+  },
+  zksolc: {
+    version: ZKSOLC_VERSION,
+    settings: {
+      // find all available options in the official documentation
+      // https://docs.zksync.io/build/tooling/hardhat/hardhat-zksync-solc#configuration
     },
   },
   typechain: {
@@ -27,7 +38,7 @@ module.exports = {
     hardhat: {
       loggingEnabled: false
     },
-    localhost: {
+    development: {
       url: process.env.PROVIDER_URL,
       accounts: [process.env.PRIVATE_KEY]
     },
@@ -37,21 +48,29 @@ module.exports = {
     },
     StatusNetwork: {
       url: process.env.PROVIDER_URL,
-      accounts: [process.env.PRIVATE_KEY]
-    }
+      accounts: [process.env.PRIVATE_KEY],
+      chainId: parseInt(process.env.VERIFY_CHAIN_ID, 10)
+    },
+    abstractTestnet: {
+      url: process.env.PROVIDER_URL,
+      ethNetwork: "sepolia",
+      zksync: true,
+      chainId: parseInt(process.env.VERIFY_CHAIN_ID, 10),
+    },
   },
   etherscan: {
     apiKey: {
       // Is not required by blockscout. Can be any non-empty string
-      'StatusNetwork': "abc"
+      'StatusNetwork': "abc",
+      abstractTestnet: process.env.VERIFY_APIKEY
     },
     customChains: [
       {
-        network: "StatusNetwork",
-        chainId: 1660990954,
+        network: process.env.VERIFY_NETWORK,
+        chainId: parseInt(process.env.VERIFY_CHAIN_ID, 10),
         urls: {
-          apiURL: "https://sepoliascan.status.network/api",
-          browserURL: "https://sepoliascan.status.network/",
+          apiURL: process.env.VERIFY_API_URL,
+          browserURL: process.env.VERIFY_BROWSER_URL,
         }
       }
     ]
