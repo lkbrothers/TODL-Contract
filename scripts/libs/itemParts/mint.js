@@ -1,15 +1,29 @@
 /**
  * @file mint.js
- * @notice ItemParts NFT minting 관련 Library
- * @author hlibbc
+ * @notice ItemParts NFT minting 관련 Library (EVM + zkSync Abstract 지원)
+ * @author h
  */
-const { ethers } = require("hardhat");
-require('dotenv').config();
+const hre = require("hardhat");
+const { ethers } = hre;
+require('dotenv').config({ path: require('path').resolve(__dirname, '../.env') });
+
+// zkSync/Abstract 전용
+let ZkProvider, ZkWallet, zkUtils;
+try {
+    ({ Provider: ZkProvider, Wallet: ZkWallet, utils: zkUtils } = require("zksync-ethers"));
+} catch (_) {
+    // zksync-ethers 미설치 환경(EVM 전용)에서도 동작하도록 no-op
+}
+
+const chainId = parseInt(process.env.VERIFY_CHAIN_ID || "0", 10);
+const isZk =
+    chainId === 11124 || // abstract testnet
+    chainId === 2741;    // abstract mainnet
 
 /**
  * @notice Provider 및 Contract 초기화
  * @param {*} itemPartsAddress ItemParts NFT 컨트랙트 주소
- * @param {*} provider 타겟 블록체인 SP URL
+ * @param {*} provider 타겟 블록체인 Provider
  * @returns itemParts Contract Object
  */
 async function initializeContracts(itemPartsAddress, provider) {
@@ -23,10 +37,7 @@ async function initializeContracts(itemPartsAddress, provider) {
 }
 
 /**
- * @notice 사용자의 일일 남은 민팅량을 반환한다.
- * @param {*} itemParts ItemParts NFT 컨트랙트 주소
- * @param {*} walletAddress 사용자의 주소 (EOA)
- * @returns 사용자의 일일 남은 민팅량
+ * @notice 사용자의 일일 남은 민팅량 반환
  */
 async function checkMintingStatus(itemParts, walletAddress) {
     try {
@@ -38,48 +49,62 @@ async function checkMintingStatus(itemParts, walletAddress) {
 }
 
 /**
- * @notice ItemParts NFT mint를 수행한다.
- * @dev 한번에 mintAtTime만큼 민팅되며, 디폴트 mintAtTime 값은 5이다.
- * 각각 랜덤하게 민팅된다.
- * @param {*} itemParts ItemParts NFT 컨트랙트 주소
- * @param {*} wallet 민팅을 수행할 사용자의 주소 (EOA)
- * @returns 트랜잭션 정보 (txInfo, receipt, mintedTokens)
+ * @notice ItemParts NFT mint 실행 (EVM/zkSync 분기)
  */
 async function executeMinting(itemParts, wallet) {
     try {
-        const mintTx = await itemParts.connect(wallet).mint({
-            gasLimit: 1500000 // 약 150만 gas limit 설정
-        });
+        // EVM과 zkSync 모두 gasLimit 전송은 가능하나,
+        // zkSync는 customData.gasPerPubdata 설정을 추가로 권장
+        const overrides = {};
+        if (isZk && zkUtils) {
+            overrides.customData = {
+                gasPerPubdata: zkUtils?.DEFAULT_GAS_PER_PUBDATA_LIMIT,
+                // paymasterParams: ... (있다면 추가)
+            };
+        } else {
+            // EVM: 필요 시 gasLimit 지정
+            overrides.gasLimit = 1_500_000n;
+        }
+
+        const mintTx = await itemParts.connect(wallet).mint(overrides);
         const receipt = await mintTx.wait();
-        
-        // Gas 사용량 출력
-        console.log(`⛽ Gas 사용량: ${receipt.gasUsed.toString()} / ${mintTx.gasLimit.toString()}`);
-        console.log(`💰 Gas 비용: ${ethers.formatEther(receipt.gasUsed * receipt.gasPrice)} ETH`);
-        
-        // Minted 이벤트 파싱
+
+        // Gas/수수료 출력 (EVM/zkSync 차이 고려)
+        const gasUsed = receipt.gasUsed?.toString?.() ?? String(receipt.gasUsed || "N/A");
+        let gasPriceEth = "N/A";
+        try {
+            // EVM의 경우 가스비 계산
+            if (mintTx.gasPrice && receipt.gasUsed) {
+                const totalFeeWei = mintTx.gasPrice * receipt.gasUsed;
+                gasPriceEth = ethers.formatEther(totalFeeWei);
+            } else if (receipt.effectiveGasPrice && receipt.gasUsed) {
+                // EIP-1559
+                const totalFeeWei = receipt.effectiveGasPrice * receipt.gasUsed;
+                gasPriceEth = ethers.formatEther(totalFeeWei);
+            }
+            // zkSync는 위 값들이 없을 수 있음 → "N/A" 유지
+        } catch (_) {}
+
+        console.log(`⛽ Gas 사용량: ${gasUsed}${overrides.gasLimit ? ` / ${overrides.gasLimit}` : ""}`);
+        console.log(`💰 수수료(추정): ${gasPriceEth} ETH`);
+
+        // Minted 이벤트 파싱 (토픽 직접 파싱: 기존 로직 유지)
         const mintedTokens = [];
-        for (const log of receipt.logs) {
+        for (const log of receipt.logs || []) {
             try {
-                // Minted 이벤트 시그니처:
                 const eventSignature = "Minted(uint256,address,uint256,uint256,uint256)";
                 const eventTopic = ethers.keccak256(ethers.toUtf8Bytes(eventSignature));
-                
-                if (log.topics[0] === eventTopic) {
-                    // 이벤트 데이터 파싱
-                    const tokenId = ethers.getBigInt(log.topics[1]); // indexed parameter
-                    
-                    // 32바이트 패딩된 주소에서 하위 20바이트 추출
+                if (log.topics?.[0] === eventTopic) {
+                    const tokenId = ethers.getBigInt(log.topics[1]);
                     const paddedAddress = log.topics[2];
-                    const owner = "0x" + paddedAddress.slice(-40); // 하위 20바이트 (40자)
-                    
-                    mintedTokens.push({tokenId: tokenId.toString(), owner: owner});
+                    const owner = "0x" + paddedAddress.slice(-40);
+                    mintedTokens.push({ tokenId: tokenId.toString(), owner });
                 }
             } catch (error) {
-                // 이벤트 파싱 실패 시 무시하고 계속 진행
                 console.log("⚠️ 이벤트 파싱 실패:", error.message);
             }
         }
-        
+
         return { transaction: mintTx, receipt, mintedTokens };
     } catch (error) {
         throw new Error(`민팅 실행 실패: ${error.message}`);
@@ -87,28 +112,22 @@ async function executeMinting(itemParts, wallet) {
 }
 
 /**
- * @notice 이벤트에서 파싱된 토큰 정보를 기반으로 추가 정보를 수집
- * @param {*} itemParts ItemParts NFT 컨트랙트
- * @param {*} parts 이벤트에서 파싱된 토큰 정보 배열
- * @returns minting된 토큰정보 배열 (tokenId, owner, typeName, partsIndex, originsIndex, setNumsIndex)
+ * @notice 민팅된 토큰 상세정보 조회
  */
 async function getMintedTokensInfo(itemParts, parts) {
     const enrichedTokens = [];
-    
     for (const idx of parts) {
         try {
             const tokenInfo = await itemParts.tokenInfo(idx.tokenId);
-            
             enrichedTokens.push({
                 tokenId: idx.tokenId,
                 owner: idx.owner,
                 typeName: tokenInfo.typeName,
                 partsIndex: tokenInfo.partsIndex,
                 originsIndex: tokenInfo.originsIndex,
-                setNumsIndex: tokenInfo.setNumsIndex
+                setNumsIndex: tokenInfo.setNumsIndex,
             });
         } catch (error) {
-            // 토큰 정보를 가져올 수 없는 경우 기본 정보만 사용
             enrichedTokens.push({
                 tokenId: idx.tokenId,
                 owner: idx.owner,
@@ -116,75 +135,71 @@ async function getMintedTokensInfo(itemParts, parts) {
                 partsIndex: null,
                 originsIndex: null,
                 setNumsIndex: null,
-                error: error.message
+                error: error.message,
             });
         }
     }
     return enrichedTokens;
 }
 
-// 메인 민팅 함수
 /**
- * @notice ItemParts NFT 민팅을 수행한다.
- * @param {*} itemPartsAddress ItemParts NFT 컨트랙트
- * @param {*} customProvider provider 정보 (optional)
- * @param {*} customWallet wallet 정보 (optional)
+ * @notice ItemParts NFT 민팅
+ * @param {*} itemPartsAddress 컨트랙트 주소
+ * @param {*} customProvider (옵션)
+ * @param {*} customWallet (옵션)
  * @returns minting reports
  */
 async function mintItemParts(itemPartsAddress, customProvider = null, customWallet = null) {
     try {
-        // Provider 및 Wallet 설정
+        // Provider/Wallet 생성
         let provider, wallet;
-        
+
         if (customProvider && customWallet) {
-            // MetaMask 연동 시 사용할 수 있는 커스텀 provider/wallet
             provider = customProvider;
             wallet = customWallet;
         } else {
-            // 현재 .env 기반 설정
             const providerUrl = process.env.PROVIDER_URL || "http://localhost:8545";
             const privateKey = process.env.PRIVATE_KEY;
-            
-            if (!privateKey) {
-                throw new Error("❌ .env 파일에 PRIVATE_KEY가 설정되지 않았습니다.");
+            if (!privateKey) throw new Error("❌ .env 파일에 PRIVATE_KEY가 설정되지 않았습니다.");
+
+            if (isZk && ZkProvider && ZkWallet) {
+                provider = new ZkProvider(providerUrl);
+                wallet = new ZkWallet(privateKey, provider);
+            } else {
+                provider = new ethers.JsonRpcProvider(providerUrl);
+                wallet = new ethers.Wallet(privateKey, provider);
             }
-            
-            provider = new ethers.JsonRpcProvider(providerUrl);
-            wallet = new ethers.Wallet(privateKey, provider);
         }
 
         // 컨트랙트 초기화
         const itemParts = await initializeContracts(itemPartsAddress, provider);
-        
+
         // 민팅 실행
         const { transaction: mintTx, receipt, mintedTokens } = await executeMinting(itemParts, wallet);
 
         // 민팅 후 상태 확인
         const remainingAfter = await checkMintingStatus(itemParts, wallet.address);
 
-        // 민팅된 토큰 정보 수집
+        // 민팅된 토큰 정보 보강
         const enrichedTokens = await getMintedTokensInfo(itemParts, mintedTokens);
 
-        // 결과 포맷팅 (minter, provider, txHash, blockNumber, enrichedTokens, remainMintAmount)
+        // 결과 포맷
         const result = {
             minter: wallet.address,
-            provider: provider,
             transactionHash: mintTx.hash,
             blockNumber: receipt.blockNumber,
             mintedTokens: enrichedTokens,
-            remainingMints: remainingAfter.toString()
+            remainingMints: remainingAfter.toString(),
         };
 
         return result;
-
     } catch (error) {
         throw error;
     }
 }
 
 /**
- * @notice 민팅 결과를 출력한다.
- * @param {*} result mintItemParts 결과물
+ * @notice 민팅 결과 출력
  */
 function logResult(result) {
     console.log("\n📋 Minting Reports:");
@@ -198,8 +213,7 @@ function logResult(result) {
 }
 
 /**
- * @notice bulk로 민팅된 itemParts NFT 정보를 출력한다.
- * @param {*} mintedTokens bulk로 민팅된 itemParts NFT 정보 (배열)
+ * @notice bulk 민팅된 NFT 정보 출력
  */
 function logMintedTokens(parts) {
     console.log("\n🎁 민팅된 NFT 정보:");
@@ -218,27 +232,23 @@ function logMintedTokens(parts) {
     });
 }
 
-// 모듈로 export
-module.exports = { 
+module.exports = {
     mintItemParts,
-    logResult
+    logResult,
 };
 
-// 직접 실행 시 (테스트용)
+// CLI 테스트용
 if (require.main === module) {
     const args = process.argv.slice(2);
-    
     if (args.length < 1) {
         console.error("❌ 사용법: node mint.js <itemParts_contract_address>");
         process.exit(1);
     }
-
     const itemPartsAddress = args[0];
 
     mintItemParts(itemPartsAddress)
         .then((result) => {
-            // CLI에서만 로깅 출력
-            logResult(result)
+            logResult(result);
             console.log("\n🎯 민팅 스크립트 실행 완료");
             process.exit(0);
         })
@@ -246,4 +256,4 @@ if (require.main === module) {
             console.error("❌ 민팅 스크립트 실행 실패:", error);
             process.exit(1);
         });
-} 
+}

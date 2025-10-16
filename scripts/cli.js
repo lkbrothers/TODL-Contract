@@ -1,6 +1,5 @@
 const fs = require('fs');
 const path = require('path');
-const ethers = require('ethers')
 require('dotenv').config();
 
 // 모듈 import
